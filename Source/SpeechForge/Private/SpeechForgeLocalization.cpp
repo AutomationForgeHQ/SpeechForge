@@ -13,6 +13,7 @@
 #include "SpeechForge.h"
 #include "SpeechForgeSettings.h"
 #include "SpeechImporter.h"
+#include "SpeechSpeaker.h"
 
 #include "AssetRegistry/AssetRegistryModule.h"
 #include "EditorFramework/AssetImportData.h"
@@ -70,6 +71,113 @@ namespace SpeechLocalizationPrivate
 	bool PathsRefer(const FString& A, const FString& B)
 	{
 		return !A.IsEmpty() && !B.IsEmpty() && (A.Contains(B) || B.Contains(A));
+	}
+
+	/**
+	 * How many lines one translation request carries, and how much script around them it sees.
+	 * A scene of a dozen lines goes as one request with the whole scene as context; a long bank is
+	 * cut into stretches, each seeing a few lines either side of itself.
+	 */
+	constexpr int32 LinesPerRequest = 12;
+	constexpr int32 ContextLinesBefore = 6;
+	constexpr int32 ContextLinesAfter = 3;
+
+	/**
+	 * Words in a display name that are a rank or a title rather than the name: "Commander Hollis"
+	 * protects "Hollis", and "Yes, Commander" still translates. English, because authoring banks
+	 * are written in the authoring language and these are its common ones.
+	 */
+	bool IsTitleWord(const FString& Word)
+	{
+		static const TCHAR* const Titles[] = {
+			TEXT("Mr"), TEXT("Mrs"), TEXT("Ms"), TEXT("Miss"), TEXT("Sir"), TEXT("Lady"), TEXT("Lord"),
+			TEXT("Dr"), TEXT("Doctor"), TEXT("Professor"), TEXT("Prof"), TEXT("Captain"), TEXT("Commander"),
+			TEXT("Chief"), TEXT("Lieutenant"), TEXT("Sergeant"), TEXT("Major"), TEXT("Colonel"),
+			TEXT("General"), TEXT("Admiral"), TEXT("Officer"), TEXT("Agent"), TEXT("Private"),
+			TEXT("Corporal"), TEXT("Ensign"), TEXT("Pilot"), TEXT("Engineer"), TEXT("Old"), TEXT("Young"),
+		};
+		FString Bare = Word;
+		Bare.RemoveFromEnd(TEXT("."));
+		for (const TCHAR* Title : Titles)
+		{
+			if (Bare.Equals(Title, ESearchCase::IgnoreCase))
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** The first sentence of a speaker's description, or its first 160 characters. */
+	FString ShortNote(const FString& Description)
+	{
+		FString Note = Description.TrimStartAndEnd();
+		const int32 Stop = Note.Find(TEXT(". "));
+		if (Stop != INDEX_NONE)
+		{
+			Note.LeftInline(Stop);
+		}
+		if (Note.Len() > 160)
+		{
+			Note = Note.Left(157) + TEXT("...");
+		}
+		return Note.TrimStartAndEnd();
+	}
+
+	/** A translation pass cut into requests, run one after another. */
+	struct FTranslationPass
+	{
+		TSharedPtr<ISpeechTranslationProvider> Translator;
+		TArray<FSpeechTranslationRequest> Requests;
+		TArray<FString> Translations;
+		FString DetectedSourceLanguage;
+		int32 BilledCharacters = 0;
+	};
+
+	/**
+	 * Run request Index and everything after it, then call Done once with every translation in
+	 * order - or with the first failure, having written nothing. In series, not in parallel: a bank
+	 * is a handful of requests, and a rate-limited burst would fail halfway through.
+	 */
+	void RunTranslationPass(TSharedRef<FTranslationPass> Pass, int32 Index, FOnSpeechTranslated Done)
+	{
+		if (Index >= Pass->Requests.Num())
+		{
+			FSpeechTranslationResult All;
+			All.bSuccess = true;
+			All.Translations = Pass->Translations;
+			All.DetectedSourceLanguage = Pass->DetectedSourceLanguage;
+			All.BilledCharacters = Pass->BilledCharacters;
+			Done(All);
+			return;
+		}
+
+		const int32 Expected = Pass->Requests[Index].Texts.Num();
+		Pass->Translator->Translate(Pass->Requests[Index],
+			[Pass, Index, Expected, Done](const FSpeechTranslationResult& Result)
+		{
+			if (!Result.bSuccess)
+			{
+				Done(Result);
+				return;
+			}
+			if (Result.Translations.Num() != Expected)
+			{
+				FSpeechTranslationResult Mismatch;
+				Mismatch.Error = FString::Printf(
+					TEXT("The translator returned %d translation(s) for %d line(s) in request %d of %d. Nothing was written."),
+					Result.Translations.Num(), Expected, Index + 1, Pass->Requests.Num());
+				Done(Mismatch);
+				return;
+			}
+			Pass->Translations.Append(Result.Translations);
+			Pass->BilledCharacters += Result.BilledCharacters;
+			if (Pass->DetectedSourceLanguage.IsEmpty())
+			{
+				Pass->DetectedSourceLanguage = Result.DetectedSourceLanguage;
+			}
+			RunTranslationPass(Pass, Index + 1, Done);
+		});
 	}
 }
 
@@ -169,15 +277,12 @@ FString USpeechForgeSubsystem::LocalizeBank(
 	// The rest still has its authoring fields refreshed, so a re-cast speaker follows the source.
 	// ---------------------------------------------------------------------------------------------
 
-	FSpeechTranslationRequest Request;
-	Request.SourceLanguage = SourceBank->LanguageCode; // Empty: the service detects it.
-	Request.TargetLanguage = TargetLanguage;
-	Request.Context = FString::Printf(TEXT("Video game dialogue. %s"), *SourceBank->Description);
-
 	TArray<FName> LinesToTranslate;
+	TArray<int32> SourceIndices; // where each of LinesToTranslate sits in the source bank
 
-	for (const FSpeechLine& SourceLine : SourceBank->Lines)
+	for (int32 SourceIndex = 0; SourceIndex < SourceBank->Lines.Num(); ++SourceIndex)
 	{
+		const FSpeechLine& SourceLine = SourceBank->Lines[SourceIndex];
 		const FString SourceTextHash = FSpeechLine::ComputeSpokenTextHash(SourceLine.Text);
 		FSpeechLine* Target = Localized->FindLineMutable(SourceLine.LineId);
 
@@ -204,8 +309,8 @@ FString USpeechForgeSubsystem::LocalizeBank(
 		Spec.Text = Target != nullptr ? Target->Text : SourceLine.Text;
 		Localized->AddOrUpdateLine(Spec);
 
-		Request.Texts.Add(SourceLine.Text);
 		LinesToTranslate.Add(SourceLine.LineId);
+		SourceIndices.Add(SourceIndex);
 	}
 
 	if (LinesToTranslate.Num() == 0)
@@ -220,14 +325,113 @@ FString USpeechForgeSubsystem::LocalizeBank(
 		return FString();
 	}
 
-	UE_LOG(LogSpeechForge, Log, TEXT("Translating %d line(s) of '%s' into '%s' through %s..."),
-		LinesToTranslate.Num(), *SourceBank->GetName(), *TargetLanguage, *Translator->GetDisplayName());
+	// ---------------------------------------------------------------------------------------------
+	// What the translator is told besides the words. A line on its own is ambiguous in a way its
+	// scene is not: sent one by one with no context, "Go on. Breathe it in." came back as Spanish
+	// for "take it in" (assimilate it), and "Then we plant the first one for her." lost the planting
+	// in Spanish and German, because nothing said "the first one" was a tree. So: the source
+	// language stated rather than guessed from four words, the characters, the script around each
+	// stretch of lines, and the characters' names fenced off so they come back as written.
+	// ---------------------------------------------------------------------------------------------
+
+	const USpeechForgeSettings* Settings = USpeechForgeSettings::Get();
+	const FString SourceLanguage = !SourceBank->LanguageCode.IsEmpty()
+		? SourceBank->LanguageCode
+		: (Settings ? Settings->AuthoringLanguageCode : FString());
+
+	TMap<FName, FString> SpeakerNames;
+	TArray<FString> CastNotes;
+	TArray<FString> ProtectedTerms;
+	for (const FSpeechLine& Line : SourceBank->Lines)
+	{
+		const FName SpeakerId = Line.SpeakerId.IsNone() ? SourceBank->Defaults.SpeakerId : Line.SpeakerId;
+		if (SpeakerId.IsNone() || SpeakerNames.Contains(SpeakerId))
+		{
+			continue;
+		}
+
+		FString DisplayName = SpeakerId.ToString();
+		FString Note;
+		const FString SpeakerPath = FindSpeakerAssetPath(SpeakerId);
+		if (const USpeechSpeaker* Speaker =
+			SpeakerPath.IsEmpty() ? nullptr : LoadObject<USpeechSpeaker>(nullptr, *SpeakerPath))
+		{
+			if (!Speaker->DisplayName.TrimStartAndEnd().IsEmpty())
+			{
+				DisplayName = Speaker->DisplayName.TrimStartAndEnd();
+			}
+			Note = ShortNote(Speaker->Description);
+		}
+		SpeakerNames.Add(SpeakerId, DisplayName);
+		CastNotes.Add(Note.IsEmpty() ? DisplayName : FString::Printf(TEXT("%s (%s)"), *DisplayName, *Note));
+
+		ProtectedTerms.AddUnique(DisplayName);
+		TArray<FString> Words;
+		DisplayName.ParseIntoArrayWS(Words);
+		for (const FString& Word : Words)
+		{
+			if (Word.Len() > 1 && FChar::IsUpper(Word[0]) && !IsTitleWord(Word))
+			{
+				ProtectedTerms.AddUnique(Word);
+			}
+		}
+	}
+
+	FString ContextHeader =
+		TEXT("Video game dialogue, translated to be spoken by voice actors: keep it natural, as these people talk.");
+	if (!SourceBank->Description.TrimStartAndEnd().IsEmpty())
+	{
+		ContextHeader += TEXT(" ") + SourceBank->Description.TrimStartAndEnd();
+	}
+	if (CastNotes.Num() > 0)
+	{
+		ContextHeader += TEXT("\nCharacters: ") + FString::Join(CastNotes, TEXT("; ")) + TEXT(".");
+	}
+
+	const auto ScriptLine = [&SpeakerNames, SourceBank](int32 Index)
+	{
+		const FSpeechLine& Line = SourceBank->Lines[Index];
+		const FName SpeakerId = Line.SpeakerId.IsNone() ? SourceBank->Defaults.SpeakerId : Line.SpeakerId;
+		const FString* Name = SpeakerNames.Find(SpeakerId);
+		return FString::Printf(TEXT("%s: %s"), Name ? **Name : TEXT("?"), *Line.Text.TrimStartAndEnd());
+	};
+
+	const TSharedRef<FTranslationPass> Pass = MakeShared<FTranslationPass>();
+	Pass->Translator = Translator;
+	for (int32 First = 0; First < LinesToTranslate.Num(); First += LinesPerRequest)
+	{
+		const int32 Last = FMath::Min(First + LinesPerRequest, LinesToTranslate.Num()) - 1;
+
+		FSpeechTranslationRequest& Request = Pass->Requests.AddDefaulted_GetRef();
+		Request.SourceLanguage = SourceLanguage;
+		Request.TargetLanguage = TargetLanguage;
+		Request.ProtectedTerms = ProtectedTerms;
+		for (int32 Index = First; Index <= Last; ++Index)
+		{
+			Request.Texts.Add(SourceBank->Lines[SourceIndices[Index]].Text);
+		}
+
+		// The scene around this stretch - every line in it, translated or not, by who says it.
+		const int32 WindowStart = FMath::Max(0, SourceIndices[First] - ContextLinesBefore);
+		const int32 WindowEnd = FMath::Min(SourceBank->Lines.Num() - 1, SourceIndices[Last] + ContextLinesAfter);
+		TArray<FString> Script;
+		for (int32 Index = WindowStart; Index <= WindowEnd; ++Index)
+		{
+			Script.Add(ScriptLine(Index));
+		}
+		Request.Context = ContextHeader + TEXT("\nScript:\n") + FString::Join(Script, TEXT("\n"));
+	}
+
+	UE_LOG(LogSpeechForge, Log,
+		TEXT("Translating %d line(s) of '%s' from '%s' into '%s' through %s, in %d request(s) with the scene as context..."),
+		LinesToTranslate.Num(), *SourceBank->GetName(), SourceLanguage.IsEmpty() ? TEXT("(detect)") : *SourceLanguage,
+		*TargetLanguage, *Translator->GetDisplayName(), Pass->Requests.Num());
 
 	// Reloaded by path in the callback rather than captured: an HTTP translator completes frames
 	// or seconds later, and a GC pass in between must cost a reload, not a crash.
 	const FString SourceObjectPath = SourceBank->GetPathName();
 
-	Translator->Translate(Request,
+	RunTranslationPass(Pass, 0,
 		[this, SourceObjectPath, LocalizedObjectPath, LocalizedAssetName, LinesToTranslate, OnComplete]
 		(const FSpeechTranslationResult& Result)
 	{

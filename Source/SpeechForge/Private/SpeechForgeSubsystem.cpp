@@ -1093,6 +1093,105 @@ bool USpeechForgeSubsystem::BuildRequest(
 				OutRequest.PreviousText = Previous->Text;
 				OutRequest.PreviousRequestId = Previous->ProviderRequestId;
 			}
+
+			// The wider window, when the project asks for it. Everything above is the default and is
+			// left exactly as it was; this only ever replaces what it set with more of the same.
+			const USpeechForgeSettings* ContextSettings = USpeechForgeSettings::Get();
+			if (ContextSettings && ContextSettings->bSendConversationContext)
+			{
+				const FName DefaultSpeaker = Source->GetLineDefaults().SpeakerId;
+				const FName Speaker = Line->SpeakerId.IsNone() ? DefaultSpeaker : Line->SpeakerId;
+
+				// Walk back along the predecessors. The text window is short; the walk for the same
+				// speaker's takes goes further, because in a two-hander every other line is theirs.
+				const int32 MaxWalk = 16;
+				TArray<FString> Before;
+				TArray<FString> LinkedTakes;
+				TSet<FName> Seen;
+				Seen.Add(Line->LineId);
+
+				FName Cursor = Line->PreviousLineId;
+				for (int32 Step = 0; Step < MaxWalk && !Cursor.IsNone() && !Seen.Contains(Cursor); ++Step)
+				{
+					Seen.Add(Cursor);
+
+					const FSpeechLine* Earlier = Source->FindLine(Cursor);
+					if (!Earlier)
+					{
+						break;
+					}
+
+					if (Before.Num() < ContextSettings->ContextLinesBefore && !Earlier->Text.IsEmpty())
+					{
+						Before.Insert(Earlier->Text, 0);
+					}
+
+					const FName EarlierSpeaker = Earlier->SpeakerId.IsNone() ? DefaultSpeaker : Earlier->SpeakerId;
+					if (EarlierSpeaker == Speaker
+						&& LinkedTakes.Num() < ContextSettings->ContextLinkedTakes
+						&& !Earlier->ProviderRequestId.IsEmpty())
+					{
+						LinkedTakes.Insert(Earlier->ProviderRequestId, 0);
+					}
+
+					Cursor = Earlier->PreviousLineId;
+				}
+
+				if (Before.Num() > 0)
+				{
+					OutRequest.PreviousText = FString::Join(Before, TEXT(" "));
+				}
+
+				OutRequest.PreviousRequestIds = MoveTemp(LinkedTakes);
+				if (ContextSettings->ContextLinkedTakes == 0 || OutRequest.PreviousRequestIds.Num() > 0)
+				{
+					// Either linking is switched off, or the same speaker's takes replace the single
+					// predecessor's id - which may be another speaker's voice.
+					OutRequest.PreviousRequestId.Reset();
+				}
+
+				// Forward. A line names its predecessor and nothing names a successor, so the next line
+				// is whichever one points back at this one; the first in authoring order wins a branch.
+				if (ContextSettings->ContextLinesAfter > 0)
+				{
+					TArray<FName> AllIds;
+					Source->GetLineIds(AllIds);
+
+					TArray<FString> After;
+					FName Tail = Line->LineId;
+
+					for (int32 Step = 0; Step < ContextSettings->ContextLinesAfter; ++Step)
+					{
+						const FSpeechLine* Next = nullptr;
+						for (const FName& CandidateId : AllIds)
+						{
+							const FSpeechLine* Candidate = Source->FindLine(CandidateId);
+							if (Candidate && Candidate->PreviousLineId == Tail && !Seen.Contains(CandidateId))
+							{
+								Next = Candidate;
+								break;
+							}
+						}
+
+						if (!Next)
+						{
+							break;
+						}
+
+						Seen.Add(Next->LineId);
+						if (!Next->Text.IsEmpty())
+						{
+							After.Add(Next->Text);
+						}
+						Tail = Next->LineId;
+					}
+
+					if (After.Num() > 0)
+					{
+						OutRequest.NextText = FString::Join(After, TEXT(" "));
+					}
+				}
+			}
 		}
 		else
 		{
@@ -1308,6 +1407,12 @@ void USpeechForgeSubsystem::OpenLibraryAt(const FString& BankPath, FName LineId)
 
 	// Broadcast after invoking, so a panel spawned by that call is already listening.
 	OnLibraryFocusRequested.Broadcast(BankPath, LineId);
+}
+
+void USpeechForgeSubsystem::ShowLibraryPage(const FString& BankPath, const FString& Page, const TArray<FName>& Ids)
+{
+	FGlobalTabmanager::Get()->TryInvokeTab(FName(TEXT("SpeechLibrary")));
+	OnLibraryPageRequested.Broadcast(BankPath, Page, Ids);
 }
 
 FString USpeechForgeSubsystem::GetBankSourceDescription(const FString& BankPath) const

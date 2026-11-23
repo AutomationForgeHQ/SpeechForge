@@ -30,6 +30,14 @@ struct FSpeechSynthesisRequest
 	FString NextText;
 	FString PreviousRequestId;
 
+	/**
+	 * The same speaker's earlier takes in this conversation, oldest first.
+	 *
+	 * Filled only when the project's conversation-context option is on. When it holds anything, a
+	 * provider sends these and ignores PreviousRequestId, which may belong to another speaker.
+	 */
+	TArray<FString> PreviousRequestIds;
+
 	/** Where the provider should write its audio. Absolute path, extension already correct. */
 	FString AbsoluteOutputPath;
 };

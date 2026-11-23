@@ -103,6 +103,47 @@ public:
 	int32 RequestTimeoutSeconds = 120;
 
 	// ---------------------------------------------------------------------------------------------
+	// Conversation context
+	// ---------------------------------------------------------------------------------------------
+
+	/**
+	 * Send the surrounding conversation with each line, not only the one line before it.
+	 *
+	 * Off by default, and off means exactly the old behaviour: a line that names a predecessor sends
+	 * that one line's text and its request id. On, a line sends several lines before it and several
+	 * after it (every speaker's, in conversation order), and links to the same speaker's earlier
+	 * takes instead of to whoever happened to speak last.
+	 *
+	 * What it buys, heard rather than assumed (2026-11-13, eleven_v4, two scenes): one speaker stops
+	 * drifting in pitch from line to line, and short lines stop sounding cut from another recording.
+	 * It only does anything on a model that takes stitching context - see
+	 * ISpeechProvider::SupportsStitchingForModel - and it is not part of a line's content hash, so
+	 * switching it marks nothing stale.
+	 */
+	UPROPERTY(config, EditAnywhere, Category = "Conversation Context")
+	bool bSendConversationContext = false;
+
+	/** How many lines before this one are sent as context, following each line's predecessor. */
+	UPROPERTY(config, EditAnywhere, Category = "Conversation Context",
+		meta = (ClampMin = 1, ClampMax = 8, EditCondition = "bSendConversationContext"))
+	int32 ContextLinesBefore = 3;
+
+	/** How many lines after this one are sent as context. Zero sends none. */
+	UPROPERTY(config, EditAnywhere, Category = "Conversation Context",
+		meta = (ClampMin = 0, ClampMax = 8, EditCondition = "bSendConversationContext"))
+	int32 ContextLinesAfter = 2;
+
+	/**
+	 * How many of the same speaker's earlier takes a line is linked to, newest last. Zero links none.
+	 *
+	 * Linking is what holds a voice steady across a scene. A provider may refuse a request id it no
+	 * longer remembers; set this to zero if regenerating an old scene starts failing on that.
+	 */
+	UPROPERTY(config, EditAnywhere, Category = "Conversation Context",
+		meta = (ClampMin = 0, ClampMax = 3, EditCondition = "bSendConversationContext"))
+	int32 ContextLinkedTakes = 3;
+
+	// ---------------------------------------------------------------------------------------------
 	// Pipeline
 	// ---------------------------------------------------------------------------------------------
 

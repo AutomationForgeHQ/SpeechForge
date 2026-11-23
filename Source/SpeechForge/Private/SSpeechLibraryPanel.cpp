@@ -701,6 +701,7 @@ void SSpeechLibraryPanel::Construct(const FArguments& InArgs)
 	if (USpeechForgeSubsystem* Forge = Subsystem())
 	{
 		FocusHandle = Forge->OnLibraryFocusRequested.AddSP(this, &SSpeechLibraryPanel::FocusOn);
+		PageHandle = Forge->OnLibraryPageRequested.AddSP(this, &SSpeechLibraryPanel::ShowPage);
 
 		// Coalesced on purpose. A batch generation writes once per line, and refreshing the table a
 		// hundred times would be worse than the stale rows this fixes; one refresh on the next tick
@@ -1003,6 +1004,57 @@ void SSpeechLibraryPanel::FocusOn(const FString& BankPath, FName LineId)
 			WriteList->SetSelection(Row, ESelectInfo::Direct);
 			WriteList->RequestScrollIntoView(Row);
 			break;
+		}
+	}
+}
+
+void SSpeechLibraryPanel::ShowPage(const FString& BankPath, const FString& Page, const TArray<FName>& Ids)
+{
+	if (!BankPath.IsEmpty())
+	{
+		FocusOn(BankPath, NAME_None);
+	}
+
+	static const TMap<FString, int32> Pages = {
+		{ TEXT("Ingest"), PageIngest }, { TEXT("Cast"), PageCast }, { TEXT("Write"), PageWrite },
+		{ TEXT("Produce"), PageProduce }, { TEXT("Perform"), PagePerform }, { TEXT("Localize"), PageLocalize } };
+	for (const TPair<FString, int32>& Entry : Pages)
+	{
+		if (Entry.Key.Equals(Page, ESearchCase::IgnoreCase))
+		{
+			ActivePage = Entry.Value;
+		}
+	}
+
+	const bool bAll = Ids.Contains(FName(TEXT("*")));
+	if (ActivePage == PageCast && CastList.IsValid())
+	{
+		CastList->ClearSelection();
+		for (const TSharedPtr<FSpeechCastRow>& Row : CastRows)
+		{
+			if (Row.IsValid() && Ids.Contains(Row->SpeakerId))
+			{
+				CastList->SetSelection(Row, ESelectInfo::Direct);
+				CastList->RequestScrollIntoView(Row);
+				break;
+			}
+		}
+		return;
+	}
+
+	const TSharedPtr<SListView<TSharedPtr<FSpeechLibraryRow>>> List =
+		ActivePage == PageProduce ? ProduceList : (ActivePage == PageWrite ? WriteList : nullptr);
+	if (!List.IsValid() || Ids.Num() == 0)
+	{
+		return;
+	}
+
+	List->ClearSelection();
+	for (const TSharedPtr<FSpeechLibraryRow>& Row : Rows)
+	{
+		if (Row.IsValid() && (bAll || Ids.Contains(Row->Status.Handle.LineId)))
+		{
+			List->SetItemSelection(Row, true, ESelectInfo::Direct);
 		}
 	}
 }

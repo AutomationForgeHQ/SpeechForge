@@ -325,6 +325,20 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "SpeechForge|Navigation")
 	void OpenLibraryAt(const FString& BankPath, FName LineId);
 
+	/**
+	 * Bring the Speech Library up on one bank, on a named page, with rows selected there.
+	 *
+	 * The page row is a segmented control, which only a real mouse can switch, so without this an
+	 * agent could reach the Write page and nothing else: not the cast, not the cost of a selection,
+	 * not the pipeline table. Page is one of Ingest, Cast, Write, Produce, Perform, Localize.
+	 * Ids are speaker ids on Cast and line ids elsewhere; "*" selects every row on Produce.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "SpeechForge|Navigation")
+	void ShowLibraryPage(const FString& BankPath, const FString& Page, const TArray<FName>& Ids);
+
+	DECLARE_MULTICAST_DELEGATE_ThreeParams(FOnLibraryPageRequested, const FString& /*BankPath*/, const FString& /*Page*/, const TArray<FName>& /*Ids*/);
+	FOnLibraryPageRequested OnLibraryPageRequested;
+
 	/** Raised by OpenLibraryAt. The Speech Library listens; nothing else needs to know it exists. */
 	DECLARE_MULTICAST_DELEGATE_TwoParams(FOnLibraryFocusRequested, const FString& /*BankPath*/, FName /*LineId*/);
 	FOnLibraryFocusRequested OnLibraryFocusRequested;

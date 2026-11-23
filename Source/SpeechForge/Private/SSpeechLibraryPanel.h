@@ -367,6 +367,10 @@ private:
 
 	FDelegateHandle FocusHandle;
 
+	/** FocusOn, then a named page with rows selected on it - the toolset's way past the page row. */
+	void ShowPage(const FString& BankPath, const FString& Page, const TArray<FName>& Ids);
+	FDelegateHandle PageHandle;
+
 	/** Speech data changed somewhere; re-read on the next tick rather than trusting what was drawn. */
 	FDelegateHandle ChangedHandle;
 	bool bPendingRefresh = false;

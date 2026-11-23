@@ -9,24 +9,41 @@
  *
  * A batch rather than a string, because the callers are banks: a localisation pass translates a
  * scene's worth of lines in one call, and per-line round trips would turn a two-second job into a
- * minute of rate limiting.
+ * minute of rate limiting. The batch shares one Context, so a caller groups lines that belong
+ * together (a stretch of one scene) and gives that stretch's script as the context.
  */
 struct FSpeechTranslationRequest
 {
-	/** The strings to translate, in an order the result must preserve. */
+	/**
+	 * The strings to translate, in an order the result must preserve. Spoken words only: a
+	 * bracketed delivery tag inside a text ("[laughs]") is speech markup, not words, and a provider
+	 * must hand it back exactly as it was sent, in place.
+	 */
 	TArray<FString> Texts;
 
-	/** BCP-47-ish code of the source ("en"). Empty lets the service detect it. */
+	/**
+	 * BCP-47-ish code of the source ("en"). Empty lets the service detect it - which on a line of
+	 * four words is a guess, so callers that know the language say it.
+	 */
 	FString SourceLanguage;
 
 	/** BCP-47-ish code of the target ("de", "pt-BR"). Never empty. */
 	FString TargetLanguage;
 
 	/**
-	 * Untranslated context that may steer word choice - what the scene is, who is speaking.
-	 * Services that cannot use it ignore it; none of it is billed as translated text.
+	 * Untranslated context that steers word choice: what the scene is, who is in it, and the
+	 * surrounding script. A dialogue line alone is ambiguous in a way the scene is not - "Breathe
+	 * it in" is about air only once you know they just stepped outside, and "plant the first one"
+	 * needs the trees two lines up. Services that cannot use it ignore it; none of it is billed.
 	 */
 	FString Context;
+
+	/**
+	 * Words that must come back verbatim wherever they occur in a text: character names, call
+	 * signs. A provider that can fence words off from translation does; one that cannot may ignore
+	 * this, and the words are then at the service's mercy.
+	 */
+	TArray<FString> ProtectedTerms;
 };
 
 /** What came back. Translations align with the request's Texts by index. */
