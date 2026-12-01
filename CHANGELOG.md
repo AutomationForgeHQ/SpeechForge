@@ -8,7 +8,7 @@ not for the commit log.
 Headings are `## <x.y.z> — <date>`. Use `Added` / `Changed` / `Fixed` / `Compatibility` /
 `Known issues`, only the ones that apply.
 
-## 0.2.4 — unreleased
+## 0.2.4 — 2026-12-01
 
 ### Added
 - The Speech Library can be opened on any page (Write, Cast, Produce and the rest) with chosen lines already selected, so a script or an agent can take you straight to where the work is.
